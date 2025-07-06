@@ -16,6 +16,14 @@ class Tree:
         branch.parent = weakref.ref(self)
         return branch
 
+    def merge(self, merge_func):
+        if self.condition is not None:
+            for branch in self.branches:
+                branch.merge(merge_func)
+            self.leaf_value = merge_func(self.condition, *(branch.leaf_value for branch in self.branches))
+            self.condition = None
+            self.branches = []
+
     def __str__(self):
         assert self.leaf_value is None or (self.condition is None and len(self.branches) == 0)
         if self.leaf_value is not None:
@@ -25,10 +33,11 @@ class Tree:
 
 class BranchExplorer:
 
-    def __init__(self, ctx=None, max_size=None, max_height=None):
+    def __init__(self, ctx=None, max_size=None, max_height=None, merge_func=None):
         self.ctx = ctx
         self.max_size = max_size
         self.max_height = max_height
+        self.merge_func = merge_func
         self.reset()
 
     def reset(self):
@@ -90,6 +99,10 @@ class BranchExplorer:
         self.branch = self.branch.add_branch()
         self.height += 1
 
+    def collect(self, merge_func):
+        assert self.finished
+        self.root.merge(merge_func)
+        return self.root.leaf_value
 
 class BranchingSignal:
 
@@ -125,6 +138,9 @@ if __name__ == '__main__':
     ex = BranchExplorer()
     a, b, c, d = (BranchingSignal(z3.Bool(name), ex) for name in ('a', 'b', 'c', 'd'))
 
+    def merge_func(condition, true_value, false_value):
+        return z3.If(condition, true_value, false_value)
+
     def dut():
         if a & b:
             if c | d:
@@ -147,4 +163,5 @@ if __name__ == '__main__':
         ex.resolve(dut())
 
     print(ex.root)
+    print(ex.collect(merge_func))
 
