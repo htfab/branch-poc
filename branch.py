@@ -93,6 +93,8 @@ class BranchExplorer:
             if len(self.branch.branches) == 1:
                 break
             assert len(self.branch.branches) == 2
+            if self.merge_func is not None:
+                self.branch.merge(self.merge_func)
         s.push()
         s.add(z3.Not(self.branch.condition))
         assert s.check() != z3.unsat
@@ -135,11 +137,8 @@ class BranchingSignal:
 
 if __name__ == '__main__':
     
-    ex = BranchExplorer()
+    ex = BranchExplorer(merge_func=z3.If)
     a, b, c, d = (BranchingSignal(z3.Bool(name), ex) for name in ('a', 'b', 'c', 'd'))
-
-    def merge_func(condition, true_value, false_value):
-        return z3.If(condition, true_value, false_value)
 
     def dut():
         if a & b:
@@ -163,5 +162,4 @@ if __name__ == '__main__':
         ex.resolve(dut())
 
     print(ex.root)
-    print(ex.collect(merge_func))
 
