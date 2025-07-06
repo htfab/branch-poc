@@ -31,6 +31,7 @@ class Tree:
         else:
             return str(self.condition) + ' ? [' + ', '.join(map(str, self.branches)) + ']'
 
+
 class BranchExplorer:
 
     def __init__(self, ctx=None, max_size=None, max_height=None, merge_func=None):
@@ -107,6 +108,7 @@ class BranchExplorer:
             self.root.merge(merge_func)
         return self.root.leaf_value
 
+
 class BranchingSignal:
 
     def __init__(self, value, explorer):
@@ -140,6 +142,16 @@ class BranchingSignal:
         return self.explorer.query(self.value)
 
 
+class SignalEdge:
+
+    def __init__(self, signal, edge):
+        self.signal = signal
+        self.edge = edge
+
+    def __repr__(self):
+        return f"SignalEdge({self.signal}, '{self.edge}')"
+
+
 class Module:
 
     @staticmethod
@@ -149,21 +161,40 @@ class Module:
         for key in true_dict.keys():
             true_val = BranchingSignal.extract(true_dict[key])
             false_val = BranchingSignal.extract(false_dict[key])
-            assert (true_val is None) == (false_val is None)
-            if true_val is None:
-                merged[key] = None
-            else:
-                merged[key] = z3.simplify(z3.If(condition, true_val, false_val))
+            merged[key] = z3.simplify(z3.If(condition, true_val, false_val))
         return merged
 
-    def __init__(self):
+    def __init__(self, name):
+        self.name = name
         self.ctx = z3.Context()
         self.explorer = BranchExplorer(ctx=self.ctx, merge_func=self.merge_func)
         self.signals = {}
+        self.inputs = set()
+        self.outputs = set()
+        self.driven = set()
+        self.processes = []
 
     def add_signal(self, name):
+        assert name not in self.signals
         signal = BranchingSignal(z3.Bool(name, self.ctx), self.explorer)
         self.signals[name] = signal
+        signal.posedge = SignalEdge(signal, 'posedge')
+        signal.negedge = SignalEdge(signal, 'negedge')
+        return signal
+
+    def mark_as_driven(self, name):
+        assert name not in self.driven
+        self.driven.add(name)
+
+    def add_input(self, name):
+        signal = self.add_signal(name)
+        self.inputs.add(name)
+        self.mark_as_driven(name)
+        return signal
+
+    def add_output(self, name):
+        signal = self.add_signal(name)
+        self.outputs.add(name)
         return signal
 
     def elaborate(self, func):
@@ -173,22 +204,111 @@ class Module:
             for sig in self.signals.values():
                 sig.next = None
             func()
-            updates = {name: sig.next for name, sig in self.signals.items()}
+            updates = {name: sig.next for name, sig in self.signals.items() if sig.next is not None}
             ex.resolve(updates)
         return ex.collect()
+
+    def add_process(self, triggers, updates):
+        for key in updates.keys():
+            self.mark_as_driven(key)
+        self.processes.append((triggers, updates))
+
+    def sync(self, *triggers):
+        assert len(triggers) > 0
+        assert all(isinstance(trigger, SignalEdge) for trigger in triggers)
+        def decorator(func):
+            updates = self.elaborate(func)
+            self.add_process(triggers, updates)
+        return decorator
+
+    def comb(self, func):
+        updates = self.elaborate(func)
+        self.add_process((), updates)
+
+    @staticmethod
+    def verilog_expr(expr):
+        args = [Module.verilog_expr(ch) for ch in expr.children()]
+        kind = expr.kind()
+        if kind == z3.Z3_OP_UNINTERPRETED:
+            assert len(args) == 0
+            return expr.decl()
+        elif kind == z3.Z3_OP_NOT:
+            assert len(args) == 1
+            return f'(~{args[0]})'
+        elif kind == z3.Z3_OP_AND:
+            assert len(args) == 2
+            return f'({args[0]} & {args[1]})'
+        elif kind == z3.Z3_OP_OR:
+            assert len(args) == 2
+            return f'({args[0]} | {args[1]})'
+        elif kind == z3.Z3_OP_XOR:
+            assert len(args) == 2
+            return f'({args[0]} ^ {args[1]})'
+        elif kind == z3.Z3_OP_EQ:
+            assert len(args) == 2
+            return f'({args[0]} == {args[1]})'
+        elif kind == z3.Z3_OP_DISTINCT:
+            assert len(args) == 2
+            return f'({args[0]} != {args[1]})'
+        elif kind == z3.Z3_OP_ITE:
+            assert len(args) == 2
+            return f'({args[0]} ? {args[1]} : {args[2]})'
+        else:
+            return f'<UNIMPLEMENTED {expr}>'
+
+    def emit_verilog(self):
+        assert all(sig in self.driven for sig in self.signals)
+        regs = [sig for sig in self.signals if sig not in self.inputs and sig not in self.outputs]
+        result = f'module {self.name} ('
+        for sig in self.signals:
+            is_input = sig in self.inputs
+            is_output = sig in self.outputs
+            assert not (is_input and is_output)
+            if is_input or is_output:
+                if not result.endswith('('):
+                    result += ','
+            if is_input:
+                result += f'\n    input {sig}'
+            elif is_output:
+                result += f'\n    output reg {sig}'
+        result += '\n    );\n\n'
+        for sig in regs:
+            result += f'reg {sig};\n'
+        if regs:
+            result += '\n'
+        for triggers, updates in self.processes:
+            if triggers:
+                result += 'always_ff @('
+                result += ', '.join(f'{trigger.edge} {trigger.signal}' for trigger in triggers)
+                result += ') begin\n'
+            else:
+                result += 'always_comb begin\n'
+            for signal, update in updates.items():
+                update_verilog = self.verilog_expr(BranchingSignal.extract(update))
+                result += f'    {signal} <= {update_verilog};\n'
+            result += 'end\n\n'
+        result += 'endmodule\n'
+        return result
 
 
 if __name__ == '__main__':
     
-    m = Module()
-    a, b, c, d = (m.add_signal(name) for name in ('a', 'b', 'c', 'd'))
+    m = Module('test_module')
+    clk = m.add_input('clk')
+    rst_n = m.add_input('rst_n')
+    a = m.add_signal('a')
+    b = m.add_output('b')
 
-    def dut():
-        a.next, b.next, c.next = a, b, c
-        if a:
-            b.next = ~b
-        if b:
-            c.next = ~c
+    @m.sync(clk.posedge)
+    def update():
+        if ~rst_n:
+            a.next = False
+        else:
+            a.next = ~a
 
-    print(m.elaborate(dut))
+    @m.comb
+    def assign():
+        b.next = ~a
+
+    print(m.emit_verilog())
 
