@@ -1,3 +1,4 @@
+import textwrap
 import weakref
 import z3
 
@@ -16,14 +17,6 @@ class Tree:
         branch.parent = weakref.ref(self)
         return branch
 
-    def merge(self, merge_func):
-        if self.condition is not None:
-            for branch in self.branches:
-                branch.merge(merge_func)
-            self.leaf_value = merge_func(self.condition, *(branch.leaf_value for branch in self.branches))
-            self.condition = None
-            self.branches = []
-
     def __str__(self):
         assert self.leaf_value is None or (self.condition is None and len(self.branches) == 0)
         if self.leaf_value is not None:
@@ -34,11 +27,10 @@ class Tree:
 
 class BranchExplorer:
 
-    def __init__(self, ctx=None, max_size=None, max_height=None, merge_func=None):
+    def __init__(self, ctx=None, max_size=None, max_height=None):
         self.ctx = ctx
         self.max_size = max_size
         self.max_height = max_height
-        self.merge_func = merge_func
         self.reset()
 
     def reset(self):
@@ -94,19 +86,11 @@ class BranchExplorer:
             if len(self.branch.branches) == 1:
                 break
             assert len(self.branch.branches) == 2
-            if self.merge_func is not None:
-                self.branch.merge(self.merge_func)
         s.push()
         s.add(z3.Not(self.branch.condition))
         assert s.check() != z3.unsat
         self.branch = self.branch.add_branch()
         self.height += 1
-
-    def collect(self, merge_func=None):
-        assert self.finished
-        if merge_func is not None:
-            self.root.merge(merge_func)
-        return self.root.leaf_value
 
 
 class BranchingSignal:
@@ -154,20 +138,10 @@ class SignalEdge:
 
 class Module:
 
-    @staticmethod
-    def merge_func(condition, true_dict, false_dict):
-        assert true_dict.keys() == false_dict.keys()
-        merged = {}
-        for key in true_dict.keys():
-            true_val = BranchingSignal.extract(true_dict[key])
-            false_val = BranchingSignal.extract(false_dict[key])
-            merged[key] = z3.simplify(z3.If(condition, true_val, false_val))
-        return merged
-
     def __init__(self, name):
         self.name = name
         self.ctx = z3.Context()
-        self.explorer = BranchExplorer(ctx=self.ctx, merge_func=self.merge_func)
+        self.explorer = BranchExplorer(ctx=self.ctx)
         self.signals = {}
         self.inputs = set()
         self.outputs = set()
@@ -206,12 +180,23 @@ class Module:
             func()
             updates = {name: sig.next for name, sig in self.signals.items() if sig.next is not None}
             ex.resolve(updates)
-        return ex.collect()
+        return ex.root
 
-    def add_process(self, triggers, updates):
-        for key in updates.keys():
+    @staticmethod
+    def extract_driven(tree):
+        assert (tree.leaf_value is None and len(tree.branches) == 2) or (tree.condition is None and len(tree.branches) == 0)
+        if tree.leaf_value is not None:
+            return tuple(tree.leaf_value.keys())
+        else:
+            true_keys = Module.extract_driven(tree.branches[0])
+            false_keys = Module.extract_driven(tree.branches[1])
+            assert true_keys == false_keys
+            return true_keys
+
+    def add_process(self, triggers, tree):
+        for key in Module.extract_driven(tree):
             self.mark_as_driven(key)
-        self.processes.append((triggers, updates))
+        self.processes.append((triggers, tree))
 
     def sync(self, *triggers):
         assert len(triggers) > 0
@@ -227,11 +212,22 @@ class Module:
 
     @staticmethod
     def verilog_expr(expr):
-        args = [Module.verilog_expr(ch) for ch in expr.children()]
+        if isinstance(expr, bool):
+            expr = z3.BoolVal(expr)
+        elif isinstance(expr, int) and expr in (0, 1):
+            expr = z3.BoolVal(expr)
+        assert isinstance(expr, z3.BoolRef)
         kind = expr.kind()
+        args = [Module.verilog_expr(ch) for ch in expr.children()]
         if kind == z3.Z3_OP_UNINTERPRETED:
             assert len(args) == 0
             return expr.decl()
+        elif kind == z3.Z3_OP_FALSE:
+            assert len(args) == 0
+            return "1'b0"
+        elif kind == z3.Z3_OP_TRUE:
+            assert len(args) == 0
+            return "1'b1"
         elif kind == z3.Z3_OP_NOT:
             assert len(args) == 1
             return f'(~{args[0]})'
@@ -256,6 +252,24 @@ class Module:
         else:
             return f'<UNIMPLEMENTED {expr}>'
 
+    @staticmethod
+    def verilog_tree(tree):
+        assert tree.leaf_value is None or (tree.condition is None and len(tree.branches) == 0)
+        if tree.leaf_value is not None:
+            result = ''
+            for signal, update in tree.leaf_value.items():
+                update_verilog = Module.verilog_expr(BranchingSignal.extract(update))
+                result += f'{signal} <= {update_verilog};\n'
+            return result
+        else:
+            condition_verilog = Module.verilog_expr(BranchingSignal.extract(tree.condition))
+            result = f'if ({condition_verilog}) begin\n'
+            result += textwrap.indent(Module.verilog_tree(tree.branches[0]), '    ')
+            result += f'end else begin\n'
+            result += textwrap.indent(Module.verilog_tree(tree.branches[1]), '    ')
+            result += 'end\n'
+        return result
+
     def emit_verilog(self):
         assert all(sig in self.driven for sig in self.signals)
         regs = [sig for sig in self.signals if sig not in self.inputs and sig not in self.outputs]
@@ -276,16 +290,14 @@ class Module:
             result += f'reg {sig};\n'
         if regs:
             result += '\n'
-        for triggers, updates in self.processes:
+        for triggers, tree in self.processes:
             if triggers:
                 result += 'always_ff @('
                 result += ', '.join(f'{trigger.edge} {trigger.signal}' for trigger in triggers)
                 result += ') begin\n'
             else:
                 result += 'always_comb begin\n'
-            for signal, update in updates.items():
-                update_verilog = self.verilog_expr(BranchingSignal.extract(update))
-                result += f'    {signal} <= {update_verilog};\n'
+            result += textwrap.indent(Module.verilog_tree(tree), '    ')
             result += 'end\n\n'
         result += 'endmodule\n'
         return result
@@ -299,7 +311,7 @@ if __name__ == '__main__':
     a = m.add_signal('a')
     b = m.add_output('b')
 
-    @m.sync(clk.posedge)
+    @m.sync(clk.posedge, rst_n.negedge)
     def update():
         if ~rst_n:
             a.next = False
