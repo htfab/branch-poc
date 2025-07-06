@@ -101,9 +101,10 @@ class BranchExplorer:
         self.branch = self.branch.add_branch()
         self.height += 1
 
-    def collect(self, merge_func):
+    def collect(self, merge_func=None):
         assert self.finished
-        self.root.merge(merge_func)
+        if merge_func is not None:
+            self.root.merge(merge_func)
         return self.root.leaf_value
 
 class BranchingSignal:
@@ -112,9 +113,13 @@ class BranchingSignal:
         self.value = value
         self.explorer = explorer
 
+    @staticmethod
+    def extract(expr):
+        return expr.value if isinstance(expr, BranchingSignal) else expr
+
     _wrap_unary = lambda method: lambda self: BranchingSignal(method(self.value), self.explorer)
-    _wrap_binary = lambda method: lambda self, other: BranchingSignal(method(self.value, other.value if isinstance(other, BranchingSignal) else other), self.explorer)
-    _wrap_reflected = lambda method: lambda self, other: BranchingSignal(method(other.value if isinstance(other, BranchingSignal) else other, self.value), self.explorer)
+    _wrap_binary = lambda method: lambda self, other: BranchingSignal(method(self.value, self.extract(other)), self.explorer)
+    _wrap_reflected = lambda method: lambda self, other: BranchingSignal(method(self.extract(other), self.value), self.explorer)
     _wrap_string = lambda method: lambda self: method(self.value)
 
     __invert__ = _wrap_unary(z3.BoolRef.__invert__)
@@ -135,31 +140,55 @@ class BranchingSignal:
         return self.explorer.query(self.value)
 
 
+class Module:
+
+    @staticmethod
+    def merge_func(condition, true_dict, false_dict):
+        assert true_dict.keys() == false_dict.keys()
+        merged = {}
+        for key in true_dict.keys():
+            true_val = BranchingSignal.extract(true_dict[key])
+            false_val = BranchingSignal.extract(false_dict[key])
+            assert (true_val is None) == (false_val is None)
+            if true_val is None:
+                merged[key] = None
+            else:
+                merged[key] = z3.simplify(z3.If(condition, true_val, false_val))
+        return merged
+
+    def __init__(self):
+        self.ctx = z3.Context()
+        self.explorer = BranchExplorer(ctx=self.ctx, merge_func=self.merge_func)
+        self.signals = {}
+
+    def add_signal(self, name):
+        signal = BranchingSignal(z3.Bool(name, self.ctx), self.explorer)
+        self.signals[name] = signal
+        return signal
+
+    def elaborate(self, func):
+        ex = self.explorer
+        ex.reset()
+        while not ex.finished:
+            for sig in self.signals.values():
+                sig.next = None
+            func()
+            updates = {name: sig.next for name, sig in self.signals.items()}
+            ex.resolve(updates)
+        return ex.collect()
+
+
 if __name__ == '__main__':
     
-    ex = BranchExplorer(merge_func=z3.If)
-    a, b, c, d = (BranchingSignal(z3.Bool(name), ex) for name in ('a', 'b', 'c', 'd'))
+    m = Module()
+    a, b, c, d = (m.add_signal(name) for name in ('a', 'b', 'c', 'd'))
 
     def dut():
-        if a & b:
-            if c | d:
-                return 1
-            elif c:
-                return 2
-            else:
-                return 3
-        else:
-            if c ^ d:
-                return 4
-            elif ~a:
-                return 5
-            elif ~b:
-                return 6
-            else:
-                return 7
+        a.next, b.next, c.next = a, b, c
+        if a:
+            b.next = ~b
+        if b:
+            c.next = ~c
 
-    while not ex.finished:
-        ex.resolve(dut())
-
-    print(ex.root)
+    print(m.elaborate(dut))
 
